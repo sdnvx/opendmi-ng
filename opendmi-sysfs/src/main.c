@@ -11,6 +11,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/module.h>
+#include <linux/kobject.h>
 #include <linux/printk.h>
 
 #include <opendmi/attribute.h>
@@ -38,14 +39,38 @@ MODULE_PARM_DESC(verbose, "Log library debug messages and decoded attributes of 
 
 /**
  * @internal
- * @brief Context the structures are decoded by, held while the module is
- * loaded.
+ * @brief Resources held for the lifetime of the module.
  */
-static dmi_context_t *dmi_sysfs_context;
+struct dmi_sysfs_state
+{
+    dmi_context_t *context;
+    struct kobject *root;
+};
+
+static struct dmi_sysfs_state *dmi_sysfs_state;
+
+static ssize_t dmi_sysfs_smbios_version_show(
+        struct kobject *kobj,
+        struct kobj_attribute *attr,
+        char *buf);
+static ssize_t dmi_sysfs_entity_count_show(
+        struct kobject *kobj,
+        struct kobj_attribute *attr,
+        char *buf);
+
+static struct kobj_attribute dmi_sysfs_smbios_version_attr =
+    __ATTR(smbios_version, 0444, dmi_sysfs_smbios_version_show, nullptr);
+static struct kobj_attribute dmi_sysfs_entity_count_attr =
+    __ATTR(entity_count, 0444, dmi_sysfs_entity_count_show, nullptr);
+
+static int dmi_sysfs_init_context(dmi_context_t **pcontext);
+static int dmi_sysfs_init_sysfs(struct dmi_sysfs_state *state);
+static void dmi_sysfs_destroy_state(struct dmi_sysfs_state *state);
+static void dmi_sysfs_log_entities(dmi_context_t *context);
 
 /**
  * @internal
- * @brief Load the SMBIOS data when the module is loaded.
+ * @brief Open SMBIOS data and create the SysFS root when the module is loaded.
  *
  * @return Zero on success, or a negative error code.
  */
@@ -53,7 +78,7 @@ static int __init dmi_sysfs_init(void);
 
 /**
  * @internal
- * @brief Release the SMBIOS data when the module is unloaded.
+ * @brief Remove the SysFS tree and release SMBIOS data when the module is unloaded.
  */
 static void __exit dmi_sysfs_exit(void);
 
@@ -114,16 +139,59 @@ static void dmi_sysfs_print_attr(const dmi_entity_t *entity, const dmi_attribute
 
 static int __init dmi_sysfs_init(void)
 {
+    struct dmi_sysfs_state *state = nullptr;
+    int error = 0;
+
+    do {
+        state = kzalloc(sizeof(*state), GFP_KERNEL);
+        if (state == nullptr) {
+            error = -ENOMEM;
+            break;
+        }
+
+        error = dmi_sysfs_init_context(&state->context);
+        if (error != 0)
+            break;
+
+        // Publish the context before SysFS files become visible to readers.
+        dmi_sysfs_state = state;
+
+        error = dmi_sysfs_init_sysfs(state);
+        if (error != 0)
+            break;
+
+        dmi_sysfs_log_entities(state->context);
+
+        // Ownership has moved to the module state.
+        state = nullptr;
+    } while (false);
+
+    if (error != 0)
+        dmi_sysfs_destroy_state(state);
+
+    return error;
+}
+
+static void __exit dmi_sysfs_exit(void)
+{
+    dmi_sysfs_destroy_state(dmi_sysfs_state);
+}
+
+module_init(dmi_sysfs_init);
+module_exit(dmi_sysfs_exit);
+
+static int dmi_sysfs_init_context(dmi_context_t **pcontext)
+{
     dmi_context_t *context;
 
     context = dmi_create(DMI_CONTEXT_FLAG_LINK | DMI_CONTEXT_FLAG_AUTO_MODULES);
-    if (context == NULL)
+    if (context == nullptr)
         return -ENOMEM;
 
     dmi_set_logger(context, &dmi_sysfs_logger);
     dmi_set_log_level(context, verbose ? DMI_LOG_DEBUG : DMI_LOG_INFO);
 
-    if (!dmi_open(context, NULL)) {
+    if (!dmi_open(context, nullptr)) {
         dmi_sysfs_report_errors(context, true);
         dmi_destroy(context);
         return -ENODEV;
@@ -133,30 +201,97 @@ static int __init dmi_sysfs_init(void)
     // from being opened in relaxed mode
     dmi_sysfs_report_errors(context, false);
 
+    *pcontext = context;
+
+    return 0;
+}
+
+static int dmi_sysfs_init_sysfs(struct dmi_sysfs_state *state)
+{
+    int error = 0;
+
+    if (firmware_kobj == nullptr)
+        return -ENODEV;
+
+    state->root = kobject_create_and_add("opendmi", firmware_kobj);
+    if (state->root == nullptr)
+        return -ENOMEM;
+
+    error = sysfs_create_file(state->root, &dmi_sysfs_smbios_version_attr.attr);
+    if (error != 0)
+        return error;
+
+    error = sysfs_create_file(state->root, &dmi_sysfs_entity_count_attr.attr);
+    if (error != 0)
+        return error;
+
+    return 0;
+}
+
+static void dmi_sysfs_destroy_state(struct dmi_sysfs_state *state)
+{
+    if (state == nullptr)
+        return;
+
+    if (state->root != nullptr)
+        kobject_put(state->root);
+
+    if (dmi_sysfs_state == state)
+        dmi_sysfs_state = nullptr;
+
+    dmi_destroy(state->context);
+    kfree(state);
+}
+
+static void dmi_sysfs_log_entities(dmi_context_t *context)
+{
     dmi_registry_iter_t iter;
-    dmi_registry_iter_initialize(&iter, dmi_get_registry(context), NULL);
+    dmi_registry_iter_initialize(&iter, dmi_get_registry(context), nullptr);
 
     size_t count = 0;
     const dmi_entity_t *entity;
-    while ((entity = dmi_registry_iter_next(&iter)) != NULL) {
+    while ((entity = dmi_registry_iter_next(&iter)) != nullptr) {
         dmi_sysfs_print_entity(entity);
         count++;
     }
 
     pr_info("%zu structures decoded\n", count);
-
-    dmi_sysfs_context = context;
-
-    return 0;
 }
 
-static void __exit dmi_sysfs_exit(void)
+static ssize_t dmi_sysfs_smbios_version_show(
+        struct kobject *kobj,
+        struct kobj_attribute *attr,
+        char *buf)
 {
-    dmi_destroy(dmi_sysfs_context);
+    (void)kobj;
+    (void)attr;
+
+    if (dmi_sysfs_state == nullptr)
+        return -ENODEV;
+
+    char *version = dmi_version_format(dmi_sysfs_state->context->state.smbios_version);
+    if (version == nullptr)
+        return -ENOMEM;
+
+    ssize_t length = sysfs_emit(buf, "%s\n", version);
+    dmi_free(version);
+
+    return length;
 }
 
-module_init(dmi_sysfs_init);
-module_exit(dmi_sysfs_exit);
+static ssize_t dmi_sysfs_entity_count_show(
+        struct kobject *kobj,
+        struct kobj_attribute *attr,
+        char *buf)
+{
+    (void)kobj;
+    (void)attr;
+
+    if (dmi_sysfs_state == nullptr)
+        return -ENODEV;
+
+    return sysfs_emit(buf, "%zu\n", dmi_sysfs_state->context->state.entity_count);
+}
 
 static void dmi_sysfs_log_handler(
         dmi_log_t       *target,
